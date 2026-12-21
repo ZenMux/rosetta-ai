@@ -153,14 +153,12 @@ const good = { type: "noul" as const, noul: 0.7, confidence: 0.7 };
 it.each([
   [{ answers: { q: good }, usage: {} }, /total_input_tokens/],
   [
-    { answers: { q: good }, usage: { total_input_tokens: 2, total_output_tokens: 3 } },
+    { answers: { q: good }, usage: { total_input_tokens: 2, total_output_tokens: -1 } },
     /total_output_tokens/,
   ],
-  [{ answers: { other: good }, usage }, /question IDs/],
-  [{ answers: { q: good, extra: good }, usage }, /question IDs/],
-  [{ answers: { q: { ...good, noul: 1.2 } }, usage }, /noul/],
-  [{ answers: { q: { type: "score" } }, usage }, /type/],
-] as const)("does not fabricate an answer or usage (#%#)", (raw, expected) => {
+  [{ answers: {}, usage }, /answers/],
+  [{ usage }, /answers/],
+] as const)("rejects responses missing answers or valid usage (#%#)", (raw, expected) => {
   expect(() =>
     converter.convertResponse(
       raw as Decisions.CreateDecisionResponse,
@@ -169,33 +167,37 @@ it.each([
   ).toThrow(expected);
 });
 
-it("rejects a probability map for different choices and a score legend that does not match the rubric", () => {
-  const r = converter.convertRequest(req({ c: choice, s: score }));
-  const c = {
-    type: "choice",
-    choice: "其他",
-    probabilities: { "one item": 0.2, 其他: 0.8 },
-    confidence: 0.8,
-  } as const;
-  const s = {
-    type: "score",
-    score: 0.5,
-    legend: { 0: "low", 1: "high" },
-    probabilities: { 0: 0.5, 1: 0.5 },
-    confidence: 0.5,
-  } as const;
-  expect(() =>
+it("passes upstream answers and output tokens through verbatim without extra range or schema checks", () => {
+  const r = converter.convertRequest(req({ 问题: question, c: choice, s: score }));
+  const raw = {
+    usage: { total_input_tokens: 42, total_output_tokens: 5 },
+    answers: {
+      q_1: { type: "noul", noul: 0.0001, confidence: 0.9999, extra: "kept" },
+      c: { type: "choice", choice: "other", probabilities: { other: 1 } },
+      s: { type: "score", score: 2, legend: { 0: "HIGH", 1: "LOW" }, probabilities: { 0: 1 } },
+      extra_id: { type: "refusal", reason: "uncertain" },
+    },
+  };
+  expect(converter.convertResponse(raw as unknown as Decisions.CreateDecisionResponse, r)).toEqual({
+    model,
+    usage: { input_tokens: 42, output_tokens: 5 },
+    answers: {
+      问题: { type: "noul", noul: 0.0001, confidence: 0.9999, extra: "kept" },
+      c: { type: "choice", choice: "other", probabilities: { other: 1 } },
+      s: { type: "score", score: 2, legend: { 0: "HIGH", 1: "LOW" }, probabilities: { 0: 1 } },
+      extra_id: { type: "refusal", reason: "uncertain" },
+    },
+  });
+});
+
+it.each([0, 0.001, 0.999, 1])("passes extreme noul value %s through without rejecting", noul => {
+  const r = converter.convertRequest(req({ q: question }));
+  expect(
     converter.convertResponse(
-      { usage, answers: { c: { ...c, probabilities: { other: 1 } }, s } },
+      { answers: { q: { type: "noul", noul, confidence: Math.max(noul, 1 - noul) } }, usage },
       r
-    )
-  ).toThrow("answers.c.probabilities");
-  expect(() =>
-    converter.convertResponse(
-      { usage, answers: { c, s: { ...s, legend: { 0: "high", 1: "low" } } } },
-      r
-    )
-  ).toThrow("answers.s.legend");
+    ).answers.q
+  ).toEqual({ type: "noul", noul, confidence: Math.max(noul, 1 - noul) });
 });
 
 it("treats an object key as business text even if a question uses the same string as an image", () => {
