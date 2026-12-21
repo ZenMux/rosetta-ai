@@ -69,13 +69,13 @@ interface StreamState {
   seq: number;
   outputIndex: number;
   contentIndex: number;
-  annotationIndex: number;
   /** Running output items, mirrored so the terminal response carries `output`. */
   output: RespResponse["output"];
   current: ReasoningContext | MessageContext | null;
   /** Chat tool indices are independent of Responses output positions. */
   tools?: Map<number, ToolContext>;
   messageStarted: boolean;
+  reasoningStarted: boolean;
   finishStatus?: RespResponse["status"];
   usage?: OpenAI.CompletionUsage;
   terminalEmitted: boolean;
@@ -536,7 +536,10 @@ export class ResponsesToChatCompletionConverter {
       if (!state.current || state.current.type !== "reasoning") {
         // Close any other open item before starting reasoning.
         this.closeCurrent(events);
-        const itemId = `rs_${state.id}`;
+        const itemId = state.reasoningStarted
+          ? `rs_${state.id}_${state.outputIndex}`
+          : `rs_${state.id}`;
+        state.reasoningStarted = true;
         state.current = {
           type: "reasoning",
           itemId,
@@ -706,7 +709,6 @@ export class ResponsesToChatCompletionConverter {
     if (annotations && state.current?.type === "message") {
       for (const a of annotations) {
         if (a?.type !== "url_citation" || !a.url_citation) continue;
-        state.annotationIndex++;
         const annotation = {
           type: "url_citation" as const,
           url: a.url_citation.url,
@@ -720,7 +722,7 @@ export class ResponsesToChatCompletionConverter {
           item_id: state.current.itemId,
           output_index: state.current.outputIndex,
           content_index: state.current.contentIndex,
-          annotation_index: state.annotationIndex,
+          annotation_index: state.current.annotations.length - 1,
           annotation,
           sequence_number: state.seq++,
         } as RespStreamEvent);
@@ -739,9 +741,10 @@ export class ResponsesToChatCompletionConverter {
 
   /** Open a message output item and its first content part. */
   private openMessage(state: StreamState, kind: ContentKind, events: RespStreamEvent[]): void {
-    state.messageStarted = true;
-    const itemId = `msg_${state.id}`;
     const msgOutputIndex = state.outputIndex++;
+    // Keep the original ID for the first message, even if tools preceded it.
+    const itemId = state.messageStarted ? `msg_${state.id}_${msgOutputIndex}` : `msg_${state.id}`;
+    state.messageStarted = true;
     state.current = {
       type: "message",
       itemId,
@@ -800,6 +803,7 @@ export class ResponsesToChatCompletionConverter {
     events: RespStreamEvent[]
   ): void {
     const state = this.streamState;
+    let item: RespResponse["output"][number];
 
     if (ctx.type === "reasoning") {
       events.push({
@@ -818,20 +822,12 @@ export class ResponsesToChatCompletionConverter {
         part: { type: "summary_text", text: ctx.text },
         sequence_number: state.seq++,
       } as RespStreamEvent);
-      const item = {
+      item = {
         id: ctx.itemId,
-        type: "reasoning" as const,
-        summary: [{ type: "summary_text" as const, text: ctx.text }],
+        type: "reasoning",
+        summary: [{ type: "summary_text", text: ctx.text }],
       };
-      state.output[ctx.outputIndex] = item;
-      events.push({
-        type: "response.output_item.done",
-        item,
-        output_index: ctx.outputIndex,
-        sequence_number: state.seq++,
-      } as RespStreamEvent);
     } else if (ctx.type === "message") {
-      const status: "completed" | "incomplete" = "completed";
       const part =
         ctx.kind === "output_text"
           ? {
@@ -869,20 +865,13 @@ export class ResponsesToChatCompletionConverter {
         part,
         sequence_number: state.seq++,
       } as RespStreamEvent);
-      const item = {
+      item = {
         id: ctx.itemId,
-        type: "message" as const,
-        role: "assistant" as const,
-        status,
+        type: "message",
+        role: "assistant",
+        status: "completed",
         content: [part],
       };
-      state.output[ctx.outputIndex] = item;
-      events.push({
-        type: "response.output_item.done",
-        item,
-        output_index: ctx.outputIndex,
-        sequence_number: state.seq++,
-      } as RespStreamEvent);
     } else if (ctx.type === "function_call") {
       events.push({
         type: "response.function_call_arguments.done",
@@ -892,22 +881,15 @@ export class ResponsesToChatCompletionConverter {
         arguments: ctx.arguments,
         sequence_number: state.seq++,
       } as RespStreamEvent);
-      const item = {
+      item = {
         id: ctx.itemId,
-        type: "function_call" as const,
-        status: "completed" as const,
+        type: "function_call",
+        status: "completed",
         call_id: ctx.callId,
         name: ctx.name,
         arguments: ctx.arguments,
       };
-      state.output[ctx.outputIndex] = item;
-      events.push({
-        type: "response.output_item.done",
-        item,
-        output_index: ctx.outputIndex,
-        sequence_number: state.seq++,
-      } as RespStreamEvent);
-    } else if (ctx.type === "custom_tool_call") {
+    } else {
       events.push({
         type: "response.custom_tool_call_input.done",
         item_id: ctx.itemId,
@@ -915,21 +897,21 @@ export class ResponsesToChatCompletionConverter {
         input: ctx.input,
         sequence_number: state.seq++,
       } as RespStreamEvent);
-      const item = {
+      item = {
         id: ctx.itemId,
-        type: "custom_tool_call" as const,
+        type: "custom_tool_call",
         call_id: ctx.callId,
         name: ctx.name,
         input: ctx.input,
       };
-      state.output[ctx.outputIndex] = item;
-      events.push({
-        type: "response.output_item.done",
-        item,
-        output_index: ctx.outputIndex,
-        sequence_number: state.seq++,
-      } as RespStreamEvent);
     }
+    state.output[ctx.outputIndex] = item;
+    events.push({
+      type: "response.output_item.done",
+      item,
+      output_index: ctx.outputIndex,
+      sequence_number: state.seq++,
+    });
   }
 
   // --- Private: request helpers ---
@@ -1264,10 +1246,10 @@ export class ResponsesToChatCompletionConverter {
       seq: 0,
       outputIndex: 0,
       contentIndex: 0,
-      annotationIndex: -1,
       output: [],
       current: null,
       messageStarted: false,
+      reasoningStarted: false,
       terminalEmitted: false,
     };
   }
