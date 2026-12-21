@@ -6,13 +6,20 @@ type OpenAIMessage = OpenAI.ChatCompletionMessageParam;
 
 type BlockType = "text" | "tool_use" | "thinking" | "web_search_tool_result" | null;
 
+interface PendingTool {
+  id: string;
+  name: string;
+  parts: string[];
+}
+
 interface StreamState {
   messageStarted: boolean;
   currentBlockIndex: number;
   currentBlockType: BlockType;
   id: string;
   model: string;
-  toolCallIndexMap: Map<number, number>;
+  activeToolIndex?: number;
+  pendingTools?: Map<number, PendingTool>;
   stopReason: Anthropic.Message["stop_reason"];
   finished: boolean;
 }
@@ -271,6 +278,7 @@ export class MessagesToChatCompletionConverter {
     if (!choice) {
       // Usage-only chunk (empty choices) emitted last when stream_options.include_usage is set.
       if (chunk.usage) {
+        this.closeBlock(state, events);
         this.emitTerminalEvents(state, events, chunk.usage);
       }
       return events;
@@ -315,46 +323,28 @@ export class MessagesToChatCompletionConverter {
       });
     }
 
-    // Tool call deltas
+    // Messages has one open block. Chat can interleave arguments without a
+    // per-call finish marker, so only the first call can stream immediately.
     if (delta.tool_calls && delta.tool_calls.length) {
       for (const tc of delta.tool_calls) {
-        if (tc.id && tc.function?.name) {
+        const args = tc.function?.arguments;
+        if (state.activeToolIndex === undefined) {
+          if (!tc.id || !tc.function?.name) continue;
           this.transitionBlock(state, events, "tool_use");
-          state.toolCallIndexMap.set(tc.index, state.currentBlockIndex);
-
-          events.push({
-            type: "content_block_start",
-            index: state.currentBlockIndex,
-            content_block: {
-              type: "tool_use",
-              id: tc.id,
-              name: tc.function.name,
-              input: {},
-              caller: { type: "direct" },
-            },
-          });
-
-          if (tc.function.arguments) {
-            events.push({
-              type: "content_block_delta",
-              index: state.currentBlockIndex,
-              delta: {
-                type: "input_json_delta",
-                partial_json: tc.function.arguments,
-              },
-            });
+          state.activeToolIndex = tc.index;
+          this.startTool(events, state.currentBlockIndex, tc.id, tc.function.name);
+        } else if (tc.index !== state.activeToolIndex) {
+          const pending = (state.pendingTools ??= new Map<number, PendingTool>());
+          let tool = pending.get(tc.index);
+          if (!tool) {
+            if (!tc.id || !tc.function?.name) continue;
+            tool = { id: tc.id, name: tc.function.name, parts: [] };
+            pending.set(tc.index, tool);
           }
-        } else if (tc.function?.arguments) {
-          const blockIndex = state.toolCallIndexMap.get(tc.index) ?? state.currentBlockIndex;
-          events.push({
-            type: "content_block_delta",
-            index: blockIndex,
-            delta: {
-              type: "input_json_delta",
-              partial_json: tc.function.arguments,
-            },
-          });
+          if (args) tool.parts.push(args);
+          continue;
         }
+        if (args) this.toolArguments(events, state.currentBlockIndex, args);
       }
     } else if (this.hasReasoning(delta)) {
       // Reasoning delta -> thinking block
@@ -421,13 +411,7 @@ export class MessagesToChatCompletionConverter {
     if (choice.finish_reason) {
       state.stopReason = this.mapFinishReasonToStopReason(choice.finish_reason);
 
-      if (state.currentBlockType !== null) {
-        events.push({
-          type: "content_block_stop",
-          index: state.currentBlockIndex,
-        });
-        state.currentBlockType = null;
-      }
+      this.closeBlock(state, events);
 
       if (chunk.usage) {
         this.emitTerminalEvents(state, events, chunk.usage);
@@ -470,10 +454,52 @@ export class MessagesToChatCompletionConverter {
       currentBlockType: null,
       id: "",
       model: "",
-      toolCallIndexMap: new Map(),
       stopReason: null,
       finished: false,
     };
+  }
+
+  private startTool(
+    events: Anthropic.RawMessageStreamEvent[],
+    index: number,
+    id: string,
+    name: string
+  ): void {
+    events.push({
+      type: "content_block_start",
+      index,
+      content_block: { type: "tool_use", id, name, input: {}, caller: { type: "direct" } },
+    });
+  }
+
+  private toolArguments(
+    events: Anthropic.RawMessageStreamEvent[],
+    index: number,
+    args: string
+  ): void {
+    events.push({
+      type: "content_block_delta",
+      index,
+      delta: { type: "input_json_delta", partial_json: args },
+    });
+  }
+
+  private closeBlock(state: StreamState, events: Anthropic.RawMessageStreamEvent[]): void {
+    if (state.currentBlockType === null) return;
+    events.push({ type: "content_block_stop", index: state.currentBlockIndex });
+    state.currentBlockType = null;
+    state.activeToolIndex = undefined;
+    if (!state.pendingTools) return;
+
+    // Emit one raw delta per waiting call, in first-seen order. Joining
+    // fragments once also preserves whitespace and incomplete JSON on length.
+    for (const tool of state.pendingTools.values()) {
+      const index = ++state.currentBlockIndex;
+      this.startTool(events, index, tool.id, tool.name);
+      if (tool.parts.length) this.toolArguments(events, index, tool.parts.join(""));
+      events.push({ type: "content_block_stop", index });
+    }
+    state.pendingTools = undefined;
   }
 
   private transitionBlock(
@@ -481,9 +507,7 @@ export class MessagesToChatCompletionConverter {
     events: Anthropic.RawMessageStreamEvent[],
     newType: BlockType
   ): void {
-    if (state.currentBlockType !== null) {
-      events.push({ type: "content_block_stop", index: state.currentBlockIndex });
-    }
+    this.closeBlock(state, events);
     state.currentBlockIndex++;
     state.currentBlockType = newType;
   }

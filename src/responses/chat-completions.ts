@@ -60,14 +60,7 @@ interface CustomToolCallContext {
   input: string;
 }
 
-/**
- * The currently open output item. At most one is open at a time in a single
- * CC streaming response (choices[0]). When the item finishes — on finish_reason
- * or on transition to a different content kind / a new tool call id — the
- * associated `*.done` / `response.output_item.done` events are emitted and the
- * context is cleared.
- */
-type ItemContext = ReasoningContext | MessageContext | FunctionCallContext | CustomToolCallContext;
+type ToolContext = FunctionCallContext | CustomToolCallContext;
 
 interface StreamState {
   id: string;
@@ -79,10 +72,10 @@ interface StreamState {
   annotationIndex: number;
   /** Running output items, mirrored so the terminal response carries `output`. */
   output: RespResponse["output"];
-  /** The currently open output item, if any. */
-  current: ItemContext | null;
+  current: ReasoningContext | MessageContext | null;
+  /** Chat tool indices are independent of Responses output positions. */
+  tools?: Map<number, ToolContext>;
   messageStarted: boolean;
-  toolCallCount: number;
   finishStatus?: RespResponse["status"];
   usage?: OpenAI.CompletionUsage;
   terminalEmitted: boolean;
@@ -526,7 +519,7 @@ export class ResponsesToChatCompletionConverter {
     if (!choice) {
       // Usage-only chunk (empty choices) at the end
       if (chunk.usage) {
-        events.push(...this.closeCurrent());
+        this.finishOutput(events);
         events.push(...this.emitCompleted(chunk.usage, state.finishStatus));
       }
       return denamespaceStreamEvents(events);
@@ -542,25 +535,25 @@ export class ResponsesToChatCompletionConverter {
     if (reasoning) {
       if (!state.current || state.current.type !== "reasoning") {
         // Close any other open item before starting reasoning.
-        events.push(...this.closeCurrent());
+        this.closeCurrent(events);
         const itemId = `rs_${state.id}`;
         state.current = {
           type: "reasoning",
           itemId,
-          outputIndex: state.outputIndex,
+          outputIndex: state.outputIndex++,
           summaryIndex: 0,
           text: "",
         };
         events.push({
           type: "response.output_item.added",
           item: { type: "reasoning", id: itemId, summary: [] },
-          output_index: state.outputIndex,
+          output_index: state.current.outputIndex,
           sequence_number: state.seq++,
         } as RespStreamEvent);
         events.push({
           type: "response.reasoning_summary_part.added",
           item_id: itemId,
-          output_index: state.outputIndex,
+          output_index: state.current.outputIndex,
           summary_index: 0,
           part: { type: "summary_text", text: "" },
           sequence_number: state.seq++,
@@ -570,7 +563,7 @@ export class ResponsesToChatCompletionConverter {
       events.push({
         type: "response.reasoning_summary_text.delta",
         item_id: state.current.itemId,
-        output_index: state.outputIndex,
+        output_index: state.current.outputIndex,
         summary_index: 0,
         delta: reasoning,
         sequence_number: state.seq++,
@@ -578,45 +571,21 @@ export class ResponsesToChatCompletionConverter {
     }
 
     // Tool calls — function or custom.
-    if (delta?.tool_calls) {
+    if (delta?.tool_calls?.length) {
+      const tools = (state.tools ??= new Map<number, ToolContext>());
       for (const tc of delta.tool_calls) {
-        const isCustom = (tc as any).type === "custom" || (tc as any).custom;
-        // A new tool call begins when an id + name arrive.
-        if (tc.id && ((tc.function?.name && !isCustom) || ((tc as any).custom?.name && isCustom))) {
+        let tool = tools.get(tc.index);
+        if (!tool) {
+          const isCustom = (tc as any).type === "custom" || (tc as any).custom;
+          const name = isCustom ? (tc as any).custom?.name : tc.function?.name;
+          if (!tc.id || !name) continue;
           const callId = tc.id;
-          const name = isCustom ? (tc as any).custom.name : tc.function!.name;
-          // Close any open reasoning/message item before starting a tool call.
-          if (
-            state.current &&
-            state.current.type !== "function_call" &&
-            state.current.type !== "custom_tool_call"
-          ) {
-            events.push(...this.closeCurrent());
-          }
-          // If a tool call of a different type/id is already open, close it.
-          if (
-            state.current &&
-            ((state.current.type === "function_call" && isCustom) ||
-              (state.current.type === "custom_tool_call" && !isCustom) ||
-              (state.current.type !== "custom_tool_call" && state.current.type !== "function_call"))
-          ) {
-            events.push(...this.closeCurrent());
-          }
-          if (
-            state.current &&
-            (state.current.type === "function_call" || state.current.type === "custom_tool_call") &&
-            state.current.callId !== callId
-          ) {
-            events.push(...this.closeCurrent());
-          }
-
-          state.toolCallCount++;
-          // Tool calls live at output_index = outputIndex + toolCallCount - 1,
-          // matching the legacy converter's output_index math.
-          const outputIndex = state.outputIndex + state.toolCallCount - 1;
+          this.closeCurrent(events);
+          const outputIndex = state.outputIndex++;
+          const suffix = tools.size ? `_${outputIndex}` : "";
           if (isCustom) {
-            const itemId = `ct_${state.id}`;
-            state.current = {
+            const itemId = `ct_${state.id}${suffix}`;
+            tool = {
               type: "custom_tool_call",
               itemId,
               outputIndex,
@@ -638,8 +607,8 @@ export class ResponsesToChatCompletionConverter {
               sequence_number: state.seq++,
             } as RespStreamEvent);
           } else {
-            const itemId = `fc_${state.id}`;
-            state.current = {
+            const itemId = `fc_${state.id}${suffix}`;
+            tool = {
               type: "function_call",
               itemId,
               outputIndex,
@@ -661,27 +630,28 @@ export class ResponsesToChatCompletionConverter {
               sequence_number: state.seq++,
             } as RespStreamEvent);
           }
+          tools.set(tc.index, tool);
         }
 
-        // Arguments/input delta.
-        if (state.current?.type === "function_call" && tc.function?.arguments) {
-          state.current.arguments += tc.function.arguments;
+        // Emit each fragment immediately, even if another call is still open.
+        if (tool.type === "function_call" && tc.function?.arguments) {
+          tool.arguments += tc.function.arguments;
           events.push({
             type: "response.function_call_arguments.delta",
-            item_id: state.current.itemId,
-            output_index: state.current.outputIndex,
+            item_id: tool.itemId,
+            output_index: tool.outputIndex,
             delta: tc.function.arguments,
             sequence_number: state.seq++,
           } as RespStreamEvent);
-        } else if (state.current?.type === "custom_tool_call") {
+        } else if (tool.type === "custom_tool_call") {
           const inputDelta =
             (tc as any).custom?.input ?? (tc.function?.arguments as string | undefined) ?? "";
           if (inputDelta) {
-            state.current.input += inputDelta;
+            tool.input += inputDelta;
             events.push({
               type: "response.custom_tool_call_input.delta",
-              item_id: state.current.itemId,
-              output_index: state.current.outputIndex,
+              item_id: tool.itemId,
+              output_index: tool.outputIndex,
               delta: inputDelta,
               sequence_number: state.seq++,
             } as RespStreamEvent);
@@ -694,7 +664,7 @@ export class ResponsesToChatCompletionConverter {
     const refusalDelta = (delta as any)?.refusal;
     if (refusalDelta) {
       if (!state.current || state.current.type !== "message" || state.current.kind !== "refusal") {
-        events.push(...this.closeCurrent());
+        this.closeCurrent(events);
         this.openMessage(state, "refusal", events);
       }
       const msgCtx = state.current as MessageContext;
@@ -716,7 +686,7 @@ export class ResponsesToChatCompletionConverter {
         state.current.type !== "message" ||
         state.current.kind !== "output_text"
       ) {
-        events.push(...this.closeCurrent());
+        this.closeCurrent(events);
         this.openMessage(state, "output_text", events);
       }
       (state.current as MessageContext).outputText += delta.content;
@@ -760,7 +730,7 @@ export class ResponsesToChatCompletionConverter {
     // Close output immediately, but wait for the final usage chunk or EOF
     // before terminating the Responses stream.
     if (choice.finish_reason) {
-      events.push(...this.closeCurrent());
+      this.finishOutput(events);
       state.finishStatus = this.finishReasonToStatus(choice.finish_reason);
     }
 
@@ -771,7 +741,7 @@ export class ResponsesToChatCompletionConverter {
   private openMessage(state: StreamState, kind: ContentKind, events: RespStreamEvent[]): void {
     state.messageStarted = true;
     const itemId = `msg_${state.id}`;
-    const msgOutputIndex = state.outputIndex + state.toolCallCount;
+    const msgOutputIndex = state.outputIndex++;
     state.current = {
       type: "message",
       itemId,
@@ -807,17 +777,29 @@ export class ResponsesToChatCompletionConverter {
     } as RespStreamEvent);
   }
 
-  /**
-   * Close the currently open output item, emitting the `*.done` and
-   * `response.output_item.done` events. Mirrors the legacy converter's
-   * stopReasoning / stopOutputTextRefusal / stopFunctionCallArguments /
-   * stopCustomToolCallInput helpers.
-   */
-  private closeCurrent(): RespStreamEvent[] {
+  private finishOutput(events: RespStreamEvent[]): void {
     const state = this.streamState;
-    const ctx = state.current;
-    if (!ctx) return [];
-    const events: RespStreamEvent[] = [];
+    // Chat has no per-call finish marker. A new index does not close any
+    // previous call; all open tools finish with the choice.
+    if (state.tools) {
+      for (const tool of state.tools.values()) this.closeItem(tool, events);
+      state.tools = undefined;
+    }
+    this.closeCurrent(events);
+  }
+
+  private closeCurrent(events: RespStreamEvent[]): void {
+    const state = this.streamState;
+    if (!state.current) return;
+    this.closeItem(state.current, events);
+    state.current = null;
+  }
+
+  private closeItem(
+    ctx: ReasoningContext | MessageContext | ToolContext,
+    events: RespStreamEvent[]
+  ): void {
+    const state = this.streamState;
 
     if (ctx.type === "reasoning") {
       events.push({
@@ -841,14 +823,13 @@ export class ResponsesToChatCompletionConverter {
         type: "reasoning" as const,
         summary: [{ type: "summary_text" as const, text: ctx.text }],
       };
-      state.output.push(item);
+      state.output[ctx.outputIndex] = item;
       events.push({
         type: "response.output_item.done",
         item,
         output_index: ctx.outputIndex,
         sequence_number: state.seq++,
       } as RespStreamEvent);
-      state.outputIndex++;
     } else if (ctx.type === "message") {
       const status: "completed" | "incomplete" = "completed";
       const part =
@@ -895,14 +876,13 @@ export class ResponsesToChatCompletionConverter {
         status,
         content: [part],
       };
-      state.output.push(item);
+      state.output[ctx.outputIndex] = item;
       events.push({
         type: "response.output_item.done",
         item,
         output_index: ctx.outputIndex,
         sequence_number: state.seq++,
       } as RespStreamEvent);
-      state.outputIndex++;
     } else if (ctx.type === "function_call") {
       events.push({
         type: "response.function_call_arguments.done",
@@ -920,14 +900,13 @@ export class ResponsesToChatCompletionConverter {
         name: ctx.name,
         arguments: ctx.arguments,
       };
-      state.output.push(item);
+      state.output[ctx.outputIndex] = item;
       events.push({
         type: "response.output_item.done",
         item,
         output_index: ctx.outputIndex,
         sequence_number: state.seq++,
       } as RespStreamEvent);
-      state.outputIndex++;
     } else if (ctx.type === "custom_tool_call") {
       events.push({
         type: "response.custom_tool_call_input.done",
@@ -943,18 +922,14 @@ export class ResponsesToChatCompletionConverter {
         name: ctx.name,
         input: ctx.input,
       };
-      state.output.push(item);
+      state.output[ctx.outputIndex] = item;
       events.push({
         type: "response.output_item.done",
         item,
         output_index: ctx.outputIndex,
         sequence_number: state.seq++,
       } as RespStreamEvent);
-      state.outputIndex++;
     }
-
-    state.current = null;
-    return events;
   }
 
   // --- Private: request helpers ---
@@ -1293,7 +1268,6 @@ export class ResponsesToChatCompletionConverter {
       output: [],
       current: null,
       messageStarted: false,
-      toolCallCount: 0,
       terminalEmitted: false,
     };
   }
