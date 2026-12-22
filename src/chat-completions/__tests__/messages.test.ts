@@ -1391,7 +1391,8 @@ describe("ChatCompletionToMessagesConverter", () => {
 
         expect(result!.usage!.prompt_tokens).toBe(100);
         expect(result!.usage!.completion_tokens).toBe(50);
-        expect(result!.usage!.total_tokens).toBe(150);
+        // 100 input + 50 output + 30 cache read + 20 cache creation
+        expect(result!.usage!.total_tokens).toBe(200);
         const details = result!.usage!.prompt_tokens_details as any;
         expect(details.cached_tokens).toBe(30);
         expect(details.ephemeral_5m_input_tokens).toBe(15);

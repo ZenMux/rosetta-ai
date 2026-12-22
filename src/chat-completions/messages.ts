@@ -441,7 +441,11 @@ export class ChatCompletionToMessagesConverter {
     const usage: OpenAI.CompletionUsage = {
       prompt_tokens: state.inputTokens,
       completion_tokens: state.outputTokens,
-      total_tokens: state.inputTokens + state.outputTokens,
+      total_tokens:
+        state.inputTokens +
+        state.outputTokens +
+        state.cacheReadTokens +
+        state.cacheCreationInputTokens,
       prompt_tokens_details: {
         cached_tokens: state.cacheReadTokens,
         ...{
