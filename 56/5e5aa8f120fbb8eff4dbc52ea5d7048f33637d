@@ -1,0 +1,19 @@
+package-lock.json
+  s_070f0529a9462a::t_9080dd23a35f6a 3,9
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.2",
+  "base_commit_sha": "565e5aa8f120fbb8eff4dbc52ea5d7048f33637d",
+  "prompts": {},
+  "sessions": {
+    "s_070f0529a9462a": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2a1b7-2b05-7312-b738-57a9260004f1",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "hancheng.ln <20748212+lian-xiao-xi@users.noreply.github.com>"
+    }
+  }
+}
