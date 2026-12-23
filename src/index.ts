@@ -36,4 +36,10 @@ export {
   SystemOneDecisionResponseError,
   SystemOneDecisionBlockedError,
 } from "./systemone/gemini-decisions";
-export { SystemOneDecisionRequestError } from "./systemone/gemini-decisions-request";
+export {
+  SystemOneDecisionRequestError,
+  type DecisionAudio,
+  type DecisionImage,
+  type DecisionMedia,
+  type DecisionVideo,
+} from "./systemone/gemini-decisions-request";
