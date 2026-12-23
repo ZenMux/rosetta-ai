@@ -5,6 +5,8 @@ import type {
   GenerateContentResponse,
   Content,
   Part,
+  FunctionResponse,
+  FunctionResponsePart,
   FunctionDeclaration,
   FunctionCallingConfigMode,
   FinishReason,
@@ -18,6 +20,8 @@ import {
   type ConvertedResponse as RespResponse,
   type ConvertedResponseStreamEvent,
 } from "./utils";
+
+const DATA_URL_BASE64_RE = /^data:([^;,]+);base64,([\s\S]+)$/;
 
 // This converter already emits the function name on arguments.done events.
 type RespStreamEvent =
@@ -584,7 +588,7 @@ export class ResponsesToGeminiConverter {
             functionResponse: {
               id: typed.call_id,
               name: calls.get(typed.call_id) ?? typed.call_id,
-              response: { output: typed.output ?? "" },
+              ...convertFunctionOutput(typed.output ?? ""),
             },
           },
         ]);
@@ -627,7 +631,7 @@ export class ResponsesToGeminiConverter {
         });
       } else if (p.type === "input_image") {
         const url: string = p.image_url || "";
-        const match = url.match(/^data:([^;]+);base64,(.+)$/);
+        const match = DATA_URL_BASE64_RE.exec(url);
         if (match) {
           parts.push({
             inlineData: { mimeType: match[1], data: match[2] },
@@ -637,7 +641,7 @@ export class ResponsesToGeminiConverter {
         }
       } else if (p.type === "input_file") {
         const data: string = p.file_data || p.file_url || "";
-        const match = data.match(/^data:([^;]+);base64,(.+)$/);
+        const match = DATA_URL_BASE64_RE.exec(data);
         if (match) {
           parts.push({
             inlineData: { mimeType: match[1], data: match[2] },
@@ -1145,6 +1149,73 @@ export class ResponsesToGeminiConverter {
       user: undefined,
     } as unknown as RespResponse;
   }
+}
+
+type ToolOutputItem =
+  | OpenAI.Responses.ResponseFunctionCallOutputItem
+  | OpenAI.Responses.ResponseInputAudio
+  | {
+      type: "input_audio";
+      audio_url?: string;
+      format?: string;
+    };
+
+function convertFunctionOutput(output: string | ToolOutputItem[]): FunctionResponse {
+  if (typeof output === "string") return { response: { output } };
+  if (!Array.isArray(output)) return { response: { output: "" } };
+
+  // Gemini stores media separately. Named references retain the order of interleaved text.
+  const texts = output.filter(item => item?.type === "input_text" && typeof item.text === "string");
+  if (texts.length === output.length) return { response: { output } };
+  const parts: FunctionResponsePart[] = [];
+  const content: (string | { $ref: string })[] = [];
+  for (const item of output) {
+    if (item?.type === "input_text") {
+      if (typeof item.text === "string") {
+        content.push(item.text);
+      }
+      continue;
+    }
+    const part = toolMediaPart(item);
+    if (!part) continue;
+    if (texts.length) {
+      const displayName = `media_${parts.length}`;
+      (part.inlineData ?? part.fileData)!.displayName = displayName;
+      content.push({ $ref: displayName });
+    }
+    parts.push(part);
+  }
+  if (!parts.length) return { response: { output: texts } };
+  return { response: { output: texts.length ? content : "" }, parts };
+}
+
+function toolMediaPart(item: ToolOutputItem): FunctionResponsePart | undefined {
+  if (item?.type === "input_audio") {
+    if ("audio_url" in item && typeof item.audio_url === "string") {
+      const match = DATA_URL_BASE64_RE.exec(item.audio_url);
+      if (!match) return;
+      return { inlineData: { mimeType: match[1], data: match[2] } };
+    }
+    if ("input_audio" in item) {
+      const { data, format } = item.input_audio ?? {};
+      if (!data || !format) return;
+      return { inlineData: { mimeType: `audio/${format}`, data } };
+    }
+  }
+  if (item?.type !== "input_image" && item?.type !== "input_file") return;
+  const image = item.type === "input_image";
+  const value = image ? item.image_url : item.file_data || item.file_url;
+  if (!value || typeof value !== "string") return;
+  if (value.startsWith("data:") && value.includes(";base64,")) {
+    // The payload may be an opaque storage key until the gateway sends the request.
+    const match = DATA_URL_BASE64_RE.exec(value);
+    if (!match) return;
+    return { inlineData: { mimeType: match[1], data: match[2] } };
+  }
+
+  return {
+    fileData: { fileUri: value, mimeType: image ? "image/*" : "application/octet-stream" },
+  };
 }
 
 function isObject(value: unknown): value is Record<string, any> {
