@@ -8,6 +8,15 @@ export interface SystemOneDecisionRequest {
 
 // Bindings are supplied by the caller; Rosetta never opens files or fetches URLs.
 export type DecisionImage = Extract<Decisions.DecisionInputContent, { type: "image" }>;
+export type DecisionAudio = Extract<Decisions.DecisionInputContent, { type: "audio" }>;
+export type DecisionVideo = Extract<Decisions.DecisionInputContent, { type: "video" }>;
+export type DecisionMedia = DecisionImage | DecisionAudio | DecisionVideo;
+
+const MEDIA_LABEL_PREFIX: Record<DecisionMedia["type"], string> = {
+  image: "Image",
+  audio: "Audio",
+  video: "Video",
+};
 export interface DecisionQuestionMapping {
   id: string;
   originalId: string;
@@ -103,18 +112,19 @@ export interface ConvertedDecisionRequest {
 }
 export function convertSystemOneDecisionRequest(
   request: SystemOneDecisionRequest,
-  images: ReadonlyMap<string, DecisionImage>
+  media: ReadonlyMap<string, DecisionMedia>
 ): ConvertedDecisionRequest {
   if (!record(request.questions)) invalid("questions", "expected an object");
   const entries = Object.entries(request.questions);
   count(entries.length, "questions", 1, 1000);
   const labels = new Map<string, string>();
-  if (images.size) {
+  if (media.size) {
     // Avoid duplicating the whole JSON body just to reserve existing labels.
     const occupied = new Set<string>();
     function reserve(value: unknown) {
       if (typeof value === "string") {
-        for (const match of value.matchAll(/\[Image \d+\]/g)) occupied.add(match[0]);
+        for (const match of value.matchAll(/\[(?:Image|Audio|Video) \d+\]/g))
+          occupied.add(match[0]);
       } else if (Array.isArray(value)) {
         value.forEach(reserve);
       } else if (record(value)) {
@@ -126,19 +136,20 @@ export function convertSystemOneDecisionRequest(
     }
     reserve(request.state);
     reserve(request.questions);
-    let i = 0;
-    for (const ref of images.keys()) {
-      if (!ref.trim()) invalid("assets", "empty image reference");
+    const counters: Record<DecisionMedia["type"], number> = { image: 0, audio: 0, video: 0 };
+    for (const [ref, item] of media) {
+      if (!ref.trim()) invalid("assets", `empty ${item.type} reference`);
+      const prefix = MEDIA_LABEL_PREFIX[item.type];
       let label: string;
       do {
-        label = `[Image ${++i}]`;
+        label = `[${prefix} ${++counters[item.type]}]`;
       } while (occupied.has(label));
       labels.set(ref, label);
     }
   }
   function replacer(used: Map<string, string>): Replace {
     return (s, path) => {
-      // Track one occurrence per distinct image, not an array of every reference in a large state.
+      // Track one occurrence per distinct media reference, not an array of every hit in a large state.
       const pending = [];
       for (const [ref, label] of labels) {
         const start = s.indexOf(ref);
@@ -152,7 +163,7 @@ export function convertSystemOneDecisionRequest(
         for (let i = 1; i < pending.length; i++)
           if (pending[i].start < pending[next].start) next = i;
         const hit = pending[next];
-        if (hit.start < end) invalid(path, "overlapping image references");
+        if (hit.start < end) invalid(path, "overlapping media references");
         output += s.slice(end, hit.start) + hit.label;
         end = hit.start + hit.ref.length;
         if (!used.has(hit.ref)) used.set(hit.ref, path);
@@ -181,7 +192,7 @@ export function convertSystemOneDecisionRequest(
           if (!other.has(ref))
             invalid(
               source,
-              `${ref} is visible to only some questions; Google Decisions requires shared images`
+              `${ref} is visible to only some questions; Google Decisions requires shared media`
             );
         }
       }
@@ -202,14 +213,14 @@ export function convertSystemOneDecisionRequest(
     };
   });
   const blocks: Decisions.DecisionInputContent[] = [{ type: "text", text: state }];
-  for (const [ref, image] of images) {
+  for (const [ref, item] of media) {
     if (!shared.has(ref) && !firstExtra?.has(ref))
-      invalid(`assets.${ref}`, "image is not referenced by any string value");
-    blocks.push({ type: "text", text: `\n${labels.get(ref)}:\n` }, image);
+      invalid(`assets.${ref}`, `${item.type} is not referenced by any string value`);
+    blocks.push({ type: "text", text: `\n${labels.get(ref)}:\n` }, item);
   }
   const body: Decisions.CreateDecisionRequest = {
     model: request.model,
-    input: images.size ? blocks : state,
+    input: media.size ? blocks : state,
     questions: Object.fromEntries(mapping.map(m => [m.id, m.question])),
   };
   return { body, mapping };

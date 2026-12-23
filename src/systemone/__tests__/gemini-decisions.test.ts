@@ -1,5 +1,6 @@
 import type { Decisions } from "@google/genai";
 import {
+  type DecisionMedia,
   SystemOneDecisionBlockedError,
   SystemOneDecisionResponseError,
   SystemOneDecisionRequestError,
@@ -254,4 +255,90 @@ it("keeps empty feedback without answers a malformed response", () => {
     );
   expect(convert).toThrow(SystemOneDecisionResponseError);
   expect(convert).not.toThrow(SystemOneDecisionBlockedError);
+});
+
+it("maps audio and video media blocks alongside images and reserves existing labels", () => {
+  const audio = {
+    type: "audio" as const,
+    mime_type: "audio/wav",
+    uri: "https://r2.invalid/temp/systemone/call.wav?X-Amz-Signature=sig",
+  };
+  const video = {
+    type: "video" as const,
+    mime_type: "video/mp4",
+    uri: "https://r2.invalid/temp/systemone/clip.mp4?X-Amz-Signature=sig",
+  };
+  const media = new Map<string, DecisionMedia>([
+    ["<photo>", image("IMG")],
+    ["<call>", audio],
+    ["<clip>", video],
+  ]);
+  const r = converter.convertRequest(
+    req(
+      {
+        rating: { ...score, criteria: ["poor <call>", "good <call>"] },
+        check: { ...question, instructions: "Compare <photo>, <call>, and <clip>" },
+      },
+      {
+        note: "[Audio 1] and [Video 1] already appear in text",
+        photo: "<photo>",
+        call: "<call>",
+        clip: "<clip>",
+      }
+    ),
+    media
+  );
+  expect(r.body.input).toEqual([
+    {
+      type: "text",
+      text: JSON.stringify({
+        note: "[Audio 1] and [Video 1] already appear in text",
+        photo: "[Image 1]",
+        call: "[Audio 2]",
+        clip: "[Video 2]",
+      }),
+    },
+    { type: "text", text: "\n[Image 1]:\n" },
+    image("IMG"),
+    { type: "text", text: "\n[Audio 2]:\n" },
+    audio,
+    { type: "text", text: "\n[Video 2]:\n" },
+    video,
+  ]);
+  expect(r.body.questions.check.instructions).toBe("Compare [Image 1], [Audio 2], and [Video 2]");
+  const ratingAnswer = {
+    type: "score" as const,
+    score: 0.8,
+    legend: { 0: "poor [Audio 2]", 1: "good [Audio 2]" },
+    probabilities: { 0: 0.2, 1: 0.8 },
+    confidence: 0.8,
+  };
+  expect(
+    converter.convertResponse({ answers: { rating: ratingAnswer, check: good }, usage }, r).answers
+      .rating
+  ).toMatchObject({
+    score: 0.8,
+    legend: { 0: "poor <call>", 1: "good <call>" },
+  });
+});
+
+it("rejects unreferenced or question-private audio and video bindings", () => {
+  const audio = {
+    type: "audio" as const,
+    mime_type: "audio/mpeg",
+    uri: "https://r2.invalid/a.mp3",
+  };
+  const video = { type: "video" as const, mime_type: "video/mp4", uri: "https://r2.invalid/v.mp4" };
+  expect(() =>
+    converter.convertRequest(
+      req({ a: { ...question, instructions: "check <v>" }, b: question }, "<a>"),
+      new Map<string, typeof audio | typeof video>([
+        ["<a>", audio],
+        ["<v>", video],
+      ])
+    )
+  ).toThrow(/questions\.a\.instructions: <v> is visible to only some questions/);
+  expect(() =>
+    converter.convertRequest(req({ a: question }, "plain text"), new Map([["<v>", video]]))
+  ).toThrow(/assets\.<v>: video is not referenced/);
 });

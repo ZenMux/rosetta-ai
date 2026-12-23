@@ -2,7 +2,7 @@ import type { Decisions } from "@google/genai";
 import {
   convertSystemOneDecisionRequest,
   type ConvertedDecisionRequest,
-  type DecisionImage,
+  type DecisionMedia,
   type SystemOneDecisionRequest,
 } from "./gemini-decisions-request";
 
@@ -37,9 +37,9 @@ interface SystemOneDecisionResponse {
 export class SystemOneToGeminiDecisionsConverter {
   convertRequest(
     request: SystemOneDecisionRequest,
-    images: ReadonlyMap<string, DecisionImage> = new Map()
+    media: ReadonlyMap<string, DecisionMedia> = new Map()
   ): ConvertedDecisionRequest {
-    return convertSystemOneDecisionRequest(request, images);
+    return convertSystemOneDecisionRequest(request, media);
   }
 
   convertResponse(
