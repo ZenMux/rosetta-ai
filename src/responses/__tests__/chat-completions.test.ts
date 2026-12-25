@@ -366,6 +366,158 @@ describe("ResponsesToChatCompletionConverter", () => {
       expect((result as any).web_search_options.search_context_size).toBe("medium");
     });
 
+    describe("replaying assistant turns (#86)", () => {
+      const reasoning = {
+        type: "reasoning" as const,
+        id: "rs_1",
+        summary: [{ type: "summary_text" as const, text: "I should look up A-17." }],
+      };
+      const call = {
+        type: "function_call" as const,
+        call_id: "call_1",
+        name: "lookup",
+        arguments: '{"part":"A-17"}',
+      };
+      const tool = {
+        id: call.call_id,
+        type: "function",
+        function: { name: call.name, arguments: call.arguments },
+      };
+
+      it("keeps reasoning, text and a function call together before the tool result", () => {
+        const { messages } = converter.convertRequest({
+          model: "gpt-4o",
+          store: false,
+          input: [
+            { role: "user", content: "Check stock" },
+            reasoning,
+            {
+              type: "message",
+              id: "msg_1",
+              status: "completed",
+              role: "assistant",
+              content: [{ type: "output_text", text: "Checking A-17 now.", annotations: [] }],
+            },
+            call,
+            { type: "function_call_output", call_id: call.call_id, output: "12" },
+            { role: "assistant", content: "12 units." },
+          ],
+        });
+        expect(messages).toEqual([
+          { role: "user", content: "Check stock" },
+          {
+            role: "assistant",
+            reasoning_content: reasoning.summary[0].text,
+            content: "Checking A-17 now.",
+            tool_calls: [tool],
+          },
+          { role: "tool", tool_call_id: call.call_id, content: "12" },
+          { role: "assistant", content: "12 units." },
+        ]);
+      });
+
+      it.each(["user", "system", "developer"] as const)(
+        "starts a new turn after a %s message",
+        role => {
+          const { messages } = converter.convertRequest({
+            model: "gpt-4o",
+            input: [
+              reasoning,
+              { role: "assistant", content: "First" },
+              { role, content: "Next" },
+              call,
+            ],
+          });
+          expect(messages).toEqual([
+            { role: "assistant", reasoning_content: reasoning.summary[0].text, content: "First" },
+            { role, content: "Next" },
+            { role: "assistant", tool_calls: [tool] },
+          ]);
+        }
+      );
+
+      it("retains mixed tool IDs and raw custom input, then starts a fresh turn", () => {
+        const { messages } = converter.convertRequest({
+          model: "gpt-4o",
+          input: [
+            { role: "assistant", content: "Running" },
+            call,
+            { type: "custom_tool_call", call_id: "c2", name: "shell", input: "pwd\n" },
+            { type: "custom_tool_call_output", call_id: "c2", output: "/app" },
+            { type: "function_call_output", call_id: call.call_id, output: "12" },
+            reasoning,
+          ],
+        });
+        expect(messages).toEqual([
+          {
+            role: "assistant",
+            content: "Running",
+            tool_calls: [
+              tool,
+              { id: "c2", type: "custom", custom: { name: "shell", input: "pwd\n" } },
+            ],
+          },
+          { role: "tool", tool_call_id: "c2", content: "/app" },
+          { role: "tool", tool_call_id: call.call_id, content: "12" },
+          { role: "assistant", reasoning_content: reasoning.summary[0].text },
+        ]);
+      });
+
+      it("preserves multipart shorthand assistant content and the next typed user boundary", () => {
+        const { messages } = converter.convertRequest({
+          model: "gpt-4o",
+          input: [
+            reasoning,
+            {
+              role: "assistant",
+              content: [
+                { type: "input_text", text: "A" },
+                { type: "input_text", text: "B" },
+              ],
+            },
+            call,
+            { type: "message", role: "user", content: "Q" },
+            { role: "assistant", content: "C" },
+          ],
+        });
+        expect(messages).toEqual([
+          {
+            role: "assistant",
+            reasoning_content: reasoning.summary[0].text,
+            content: [
+              { type: "text", text: "A" },
+              { type: "text", text: "B" },
+            ],
+            tool_calls: [tool],
+          },
+          { role: "user", content: "Q" },
+          { role: "assistant", content: "C" },
+        ]);
+      });
+
+      it("keeps repeated text and summaries at the end of input without an empty assistant", () => {
+        const { messages } = converter.convertRequest({
+          model: "gpt-4o",
+          input: [
+            { ...reasoning, summary: [] },
+            { role: "user", content: "Q" },
+            reasoning,
+            { ...reasoning, id: "rs_2", summary: [{ type: "summary_text", text: " Then reply." }] },
+            { type: "message", role: "assistant", content: "A" },
+            { type: "message", role: "assistant", content: "B" },
+          ],
+        });
+        expect(messages).toEqual([
+          { role: "user", content: "Q" },
+          {
+            role: "assistant",
+            reasoning_content: "I should look up A-17. Then reply.",
+            content: "AB",
+          },
+        ]);
+      });
+    });
+
     it("merges consecutive function_call items into one assistant message", () => {
       const result = converter.convertRequest({
         model: "gpt-4o",

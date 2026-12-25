@@ -314,6 +314,8 @@ Usage also re-emits enriched OpenAI-style fields (`prompt_tokens`, `completion_t
 | `include` (logprobs) | `top_logprobs` | Set to 20 |
 | `stream` | `stream` + `stream_options` | |
 
+When replaying history, consecutive reasoning summaries, assistant messages, function calls, and custom tool calls form one Chat assistant message. A user, system, developer, tool result, or unsupported item ends the group. Tool results retain their original call IDs.
+
 **Not converted:** `previous_response_id`
 
 ### Response (CC → Responses)

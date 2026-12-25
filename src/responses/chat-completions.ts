@@ -975,41 +975,56 @@ export class ResponsesToChatCompletionConverter {
       return;
     }
 
-    const pendingToolCalls: OpenAI.Chat.Completions.ChatCompletionMessageToolCall[] = [];
-
-    const flushToolCalls = () => {
-      if (pendingToolCalls.length > 0) {
-        messages.push({
-          role: "assistant",
-          tool_calls: [...pendingToolCalls],
-        });
-        pendingToolCalls.length = 0;
+    // Responses represents a single assistant turn as several adjacent items.
+    // Build the output message lazily so an empty summary creates no turn.
+    type Assistant = OpenAI.Chat.Completions.ChatCompletionAssistantMessageParam & {
+      reasoning_content?: string;
+    };
+    let current: Assistant | undefined;
+    const assistant = (): Assistant => {
+      if (!current) {
+        current = { role: "assistant" };
+        messages.push(current);
       }
+      return current;
+    };
+    const appendText = (text: string) => {
+      const msg = assistant();
+      if (Array.isArray(msg.content)) msg.content.push({ type: "text", text });
+      else msg.content = (msg.content ?? "") + text;
     };
 
-    for (const item of input!) {
+    for (const item of input) {
       if ("role" in item && "content" in item && !("type" in item)) {
         // EasyInputMessage: { role, content } with no `type` field.
         // content may be a string or an array of input parts.
-        flushToolCalls();
         const role = item.role;
         if (role === "user" || role === "system" || role === "developer" || role === "assistant") {
           const content =
             typeof item.content === "string"
               ? item.content
               : this.convertInputContent(item.content);
-          messages.push({
-            role,
-            content,
-          } as OpenAI.Chat.Completions.ChatCompletionMessageParam);
+          if (role === "assistant") {
+            if (typeof content === "string") appendText(content);
+            else {
+              const msg = assistant();
+              const parts = Array.isArray(msg.content) ? msg.content : [];
+              if (typeof msg.content === "string") parts.push({ type: "text", text: msg.content });
+              for (const part of content as typeof parts) parts.push(part);
+              msg.content = parts;
+            }
+          } else {
+            current = undefined;
+            messages.push({ role, content } as OpenAI.Chat.Completions.ChatCompletionMessageParam);
+          }
         }
         continue;
       }
 
       const typed = item as any;
       if (typed.type === "message") {
-        flushToolCalls();
         if (typed.role === "user" || typed.role === "system" || typed.role === "developer") {
+          current = undefined;
           const content =
             typeof typed.content === "string"
               ? typed.content
@@ -1029,15 +1044,9 @@ export class ResponsesToChatCompletionConverter {
               }
             }
           }
-          if (textParts.length > 0) {
-            messages.push({
-              role: "assistant",
-              content: textParts.join(""),
-            });
-          }
+          if (textParts.length > 0) appendText(textParts.join(""));
         }
       } else if (typed.type === "reasoning") {
-        flushToolCalls();
         const summaryTexts: string[] = [];
         if (Array.isArray(typed.summary)) {
           for (const s of typed.summary) {
@@ -1045,37 +1054,33 @@ export class ResponsesToChatCompletionConverter {
           }
         }
         if (summaryTexts.length > 0) {
-          const msg: any = { role: "assistant" };
-          msg.reasoning_content = summaryTexts.join("");
-          messages.push(msg);
+          const msg = assistant();
+          msg.reasoning_content = (msg.reasoning_content ?? "") + summaryTexts.join("");
         }
       } else if (typed.type === "function_call") {
-        pendingToolCalls.push({
+        (assistant().tool_calls ??= []).push({
           id: typed.call_id,
           type: "function",
           function: { name: typed.name, arguments: typed.arguments },
         });
-      } else if (typed.type === "function_call_output") {
-        flushToolCalls();
+      } else if (typed.type === "custom_tool_call") {
+        (assistant().tool_calls ??= []).push({
+          id: typed.call_id,
+          type: "custom",
+          custom: { name: typed.name, input: typed.input },
+        });
+      } else {
+        // Tool results and unsupported items are boundaries, even when skipped.
+        current = undefined;
+        if (typed.type !== "function_call_output" && typed.type !== "custom_tool_call_output")
+          continue;
         messages.push({
           role: "tool",
           tool_call_id: typed.call_id,
           content: this.toToolContent(typed.output),
         });
-      } else if (typed.type === "custom_tool_call_output") {
-        // A custom tool's output. There is no CC "custom tool" message role;
-        // surface it as a tool message keyed by the call id, matching the
-        // legacy converter's behavior.
-        flushToolCalls();
-        messages.push({
-          role: "tool",
-          tool_call_id: typed.call_id,
-          content: this.toToolContent(typed.output),
-        } as OpenAI.Chat.Completions.ChatCompletionMessageParam);
       }
     }
-
-    flushToolCalls();
   }
 
   private convertInputContent(
