@@ -1,0 +1,26 @@
+package-lock.json
+  s_070f0529a9462a::t_9080dd23a35f6a 3,9
+src/responses/gemini.ts
+  h_795d6201dfb27b 24-25,634,644,1156-1161,1194-1203,1211,1216-1218
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.2",
+  "base_commit_sha": "2024c502b0aacc3268c7a1023a297de86a767f05",
+  "prompts": {},
+  "humans": {
+    "h_795d6201dfb27b": {
+      "author": "hancheng.ln <20748212+lian-xiao-xi@users.noreply.github.com>"
+    }
+  },
+  "sessions": {
+    "s_070f0529a9462a": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2a1b7-2b05-7312-b738-57a9260004f1",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "hancheng.ln <20748212+lian-xiao-xi@users.noreply.github.com>"
+    }
+  }
+}

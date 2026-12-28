@@ -1,0 +1,14 @@
+src/responses/gemini.ts
+  h_795d6201dfb27b 1202-1204
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.2",
+  "base_commit_sha": "7e6b96a7e06c0a58822e69747942f88eb4f96049",
+  "prompts": {},
+  "humans": {
+    "h_795d6201dfb27b": {
+      "author": "hancheng.ln <20748212+lian-xiao-xi@users.noreply.github.com>"
+    }
+  }
+}
