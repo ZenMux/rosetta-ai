@@ -391,7 +391,7 @@ for await (const chunk of converter.convertStream(responsesStream)) {
 | Anthropic Messages | OpenAI Responses |
 |---|---|
 | `model` | `model` |
-| `system` | `instructions` |
+| `system` | `input[0]` (`role: "developer"` message) |
 | `messages` (user/assistant with content blocks) | `input` (ResponseInputItem[]) |
 | `max_tokens` | `max_output_tokens` |
 | `temperature` | `temperature` |

@@ -6,7 +6,7 @@ describe("MessagesToResponsesConverter", () => {
   const converter = new MessagesToResponsesConverter();
 
   describe("convertRequest", () => {
-    it("converts system + user messages", () => {
+    it("converts system string to leading developer message without instructions", () => {
       const result = converter.convertRequest({
         model: "claude-sonnet-4-20250514",
         max_tokens: 1024,
@@ -15,24 +15,100 @@ describe("MessagesToResponsesConverter", () => {
       });
 
       expect(result.model).toBe("claude-sonnet-4-20250514");
-      expect(result.instructions).toBe("Be helpful.");
+      expect(result.instructions).toBeUndefined();
       expect(result.max_output_tokens).toBe(1024);
       const input = result.input as any[];
-      expect(input[0]).toEqual({ role: "user", type: "message", content: "Hello" });
+      expect(input[0]).toEqual({
+        role: "developer",
+        type: "message",
+        content: [{ type: "input_text", text: "Be helpful." }],
+      });
+      expect(input[1]).toEqual({ role: "user", type: "message", content: "Hello" });
     });
 
-    it("converts system content blocks to instructions", () => {
+    it("converts system content blocks to developer message and drops cache_control", () => {
       const result = converter.convertRequest({
         model: "claude-sonnet-4-20250514",
         max_tokens: 1024,
+        cache_control: { type: "ephemeral" },
         system: [
-          { type: "text", text: "Be helpful." },
+          { type: "text", text: "Be helpful.", cache_control: { type: "ephemeral" } },
           { type: "text", text: "Be concise." },
+        ],
+        tools: [
+          {
+            name: "get_weather",
+            description: "Get weather",
+            input_schema: { type: "object", properties: { city: { type: "string" } } },
+            cache_control: { type: "ephemeral" },
+          },
+        ],
+        messages: [
+          {
+            role: "user",
+            content: [{ type: "text", text: "Hi", cache_control: { type: "ephemeral" } }],
+          },
+        ],
+      });
+
+      expect(result.instructions).toBeUndefined();
+      expect((result as any).cache_control).toBeUndefined();
+      const input = result.input as any[];
+      expect(input[0]).toEqual({
+        role: "developer",
+        type: "message",
+        content: [
+          { type: "input_text", text: "Be helpful." },
+          { type: "input_text", text: "Be concise." },
+        ],
+      });
+      expect(input[1]).toEqual({
+        role: "user",
+        type: "message",
+        content: [{ type: "input_text", text: "Hi" }],
+      });
+      expect((result.tools as any[])[0]).not.toHaveProperty("cache_control");
+    });
+
+    it("omits developer message when system is empty or whitespace-only", () => {
+      const cases: Array<Anthropic.MessageCreateParams["system"]> = [
+        [],
+        "",
+        "   \n\t ",
+        [{ type: "text", text: "" }],
+        [
+          { type: "text", text: "" },
+          { type: "text", text: "   \n" },
+        ],
+      ];
+
+      for (const system of cases) {
+        const res = converter.convertRequest({
+          model: "claude-sonnet-4-20250514",
+          max_tokens: 1024,
+          system,
+          messages: [{ role: "user", content: "Hi" }],
+        });
+        expect(res.instructions).toBeUndefined();
+        expect(res.input).toEqual([{ role: "user", type: "message", content: "Hi" }]);
+      }
+
+      const mixed = converter.convertRequest({
+        model: "claude-sonnet-4-20250514",
+        max_tokens: 1024,
+        system: [
+          { type: "text", text: "" },
+          { type: "text", text: "   " },
+          { type: "text", text: "Keep me." },
         ],
         messages: [{ role: "user", content: "Hi" }],
       });
-
-      expect(result.instructions).toBe("Be helpful.\nBe concise.");
+      expect(mixed.instructions).toBeUndefined();
+      expect((mixed.input as any[])[0]).toEqual({
+        role: "developer",
+        type: "message",
+        content: [{ type: "input_text", text: "Keep me." }],
+      });
     });
 
     it("converts user multimodal content", () => {

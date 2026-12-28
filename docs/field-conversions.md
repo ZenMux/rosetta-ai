@@ -209,7 +209,7 @@ Usage also re-emits enriched OpenAI-style fields (`prompt_tokens`, `completion_t
 | Messages Field | Responses Field | Notes |
 |---|---|---|
 | `model` | `model` | |
-| `system` | `instructions` | Joined text |
+| `system` | `input[0]` (`role: "developer"` message) | Leading developer message with `input_text` parts (no top-level `instructions`) |
 | `messages` | `input` | Converted to ResponseInputItem[] |
 | `max_tokens` | `max_output_tokens` | |
 | `temperature` | `temperature` | |
