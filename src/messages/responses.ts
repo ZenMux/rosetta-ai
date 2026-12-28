@@ -27,18 +27,20 @@ export class MessagesToResponsesConverter {
   // --- Request conversion (Messages → Responses, forward) ---
 
   convertRequest(params: Anthropic.MessageCreateParams): OpenAI.Responses.ResponseCreateParams {
+    const input: OpenAI.Responses.ResponseInputItem[] = [];
+    // Emit system prompt as a leading developer message instead of top-level `instructions`
+    // so it shares the prompt-cacheable prefix with tools and conversation history.
+    const systemMessage = this.convertSystem(params.system);
+    if (systemMessage) {
+      input.push(systemMessage);
+    }
+    input.push(...this.convertMessages(params.messages));
+
     const result: OpenAI.Responses.ResponseCreateParams = {
       model: params.model as string,
-      input: this.convertMessages(params.messages),
+      input,
     };
 
-    if (params.system) {
-      if (typeof params.system === "string") {
-        result.instructions = params.system;
-      } else {
-        result.instructions = params.system.map(b => b.text).join("\n");
-      }
-    }
     if (params.max_tokens != null) {
       result.max_output_tokens = params.max_tokens;
     }
@@ -421,6 +423,32 @@ export class MessagesToResponsesConverter {
   }
 
   // --- Private: request helpers ---
+
+  private convertSystem(
+    system: Anthropic.MessageCreateParams["system"]
+  ): OpenAI.Responses.ResponseInputItem | null {
+    if (!system) return null;
+    if (typeof system === "string") {
+      if (system.trim().length === 0) return null;
+      return {
+        role: "developer",
+        type: "message",
+        content: [{ type: "input_text", text: system }],
+      };
+    }
+    const parts: OpenAI.Responses.ResponseInputText[] = [];
+    for (const block of system) {
+      if (typeof block?.text === "string" && block.text.trim().length > 0) {
+        parts.push({ type: "input_text", text: block.text });
+      }
+    }
+    if (parts.length === 0) return null;
+    return {
+      role: "developer",
+      type: "message",
+      content: parts,
+    };
+  }
 
   private convertMessages(
     messages: Anthropic.MessageParam[]
