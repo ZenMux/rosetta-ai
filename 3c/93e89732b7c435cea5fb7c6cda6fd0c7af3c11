@@ -1,0 +1,39 @@
+src/messages/__tests__/responses.test.ts
+  s_08f4f34c7cd3b5::t_8ede696d23eece 73-94,96,99-103,105-110
+  s_08f4f34c7cd3b5::t_c169a7f08651e6 9,18,21-26,29,33,35,38-63,65-72,97-98,104,111
+src/messages/responses.ts
+  s_08f4f34c7cd3b5::t_4a2c1fee9281a8 432,441
+  s_08f4f34c7cd3b5::t_41acc4ba84803b 30-38,41,427-431,433-440,442-451
+  s_08f4f34c7cd3b5::t_f6e40d31da04a2 452
+docs/field-conversions.md
+  s_08f4f34c7cd3b5::t_b7af070547ac1d 212
+package.json
+  s_08f4f34c7cd3b5::t_f3c5a5079c38a5 3
+README.md
+  s_08f4f34c7cd3b5::t_9c1ef0aca3a18a 394
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.3",
+  "base_commit_sha": "3c93e89732b7c435cea5fb7c6cda6fd0c7af3c11",
+  "prompts": {},
+  "sessions": {
+    "s_08f4f34c7cd3b5": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "228c456e-923d-44ea-8d84-75fd9b0fa522",
+        "model": "zenmux/google/gemini-4-neon:high"
+      },
+      "human_author": null
+    }
+  },
+  "trace_turns": {
+    "t_41acc4ba84803b": 109,
+    "t_4a2c1fee9281a8": 120,
+    "t_8ede696d23eece": 120,
+    "t_9c1ef0aca3a18a": 120,
+    "t_b7af070547ac1d": 120,
+    "t_c169a7f08651e6": 109,
+    "t_f3c5a5079c38a5": 109
+  }
+}
