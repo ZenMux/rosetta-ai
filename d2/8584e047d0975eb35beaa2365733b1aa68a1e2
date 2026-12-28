@@ -1,0 +1,29 @@
+src/messages/__tests__/responses.test.ts
+  s_08f4f34c7cd3b5::t_c169a7f08651e6 9,18,21-26,29,33,35,38-77,80-81,83-90
+src/messages/responses.ts
+  s_08f4f34c7cd3b5::t_41acc4ba84803b 30-38,41,427-450
+  s_08f4f34c7cd3b5::t_f6e40d31da04a2 451
+package.json
+  s_08f4f34c7cd3b5::t_f3c5a5079c38a5 3
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.3",
+  "base_commit_sha": "d28584e047d0975eb35beaa2365733b1aa68a1e2",
+  "prompts": {},
+  "sessions": {
+    "s_08f4f34c7cd3b5": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "228c456e-923d-44ea-8d84-75fd9b0fa522",
+        "model": "zenmux/google/gemini-4-neon:high"
+      },
+      "human_author": "镜弦 <yuantongtong.ytt@alibaba-inc.com>"
+    }
+  },
+  "trace_turns": {
+    "t_41acc4ba84803b": 109,
+    "t_c169a7f08651e6": 109,
+    "t_f3c5a5079c38a5": 109
+  }
+}
