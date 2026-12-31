@@ -200,6 +200,8 @@ Usage also re-emits enriched OpenAI-style fields (`prompt_tokens`, `completion_t
 
 ### Stream: text ✅ tool_calls ✅ thinking ✅ web_search_tool_result ✅ usage ✅
 
+The first Chat tool call streams immediately. Chat has no per-call finish marker, so text, thinking, or citations can arrive before the last argument fragment. To keep Messages blocks sequential, the converter defers subsequent blocks until the choice finishes or a usage-only chunk arrives. It emits them in first-seen order, joining each later call's raw argument fragments by `tool_calls[].index` without parsing them. Text and thinking before the first tool still stream immediately.
+
 ---
 
 ## 5. Messages → Responses (MessagesToResponsesConverter)
@@ -332,6 +334,8 @@ Usage also re-emits enriched OpenAI-style fields (`prompt_tokens`, `completion_t
 | `usage.*` | `usage.*` | cached_tokens, reasoning_tokens mapped |
 
 ### Stream: text ✅ tool_calls ✅ reasoning ✅ annotations ✅ usage ✅
+
+Each Chat tool index gets a distinct Responses item. Argument and custom input deltas stream immediately with that item's `item_id` and `output_index`. Repeated message and reasoning items also get distinct IDs. Open calls finish together at the end of the choice; the final `output` follows item creation order.
 
 ---
 

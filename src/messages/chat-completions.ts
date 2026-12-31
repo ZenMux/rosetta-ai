@@ -6,13 +6,27 @@ type OpenAIMessage = OpenAI.ChatCompletionMessageParam;
 
 type BlockType = "text" | "tool_use" | "thinking" | "web_search_tool_result" | null;
 
+interface PendingTool {
+  type: "tool_use";
+  id: string;
+  name: string;
+  parts: string[];
+}
+
+type PendingBlock =
+  | PendingTool
+  | { type: "thinking" | "text"; parts: string[] }
+  | { type: "web_search_tool_result"; annotations: OpenAI.ChatCompletionMessage.Annotation[] };
+
 interface StreamState {
   messageStarted: boolean;
   currentBlockIndex: number;
   currentBlockType: BlockType;
   id: string;
   model: string;
-  toolCallIndexMap: Map<number, number>;
+  activeToolIndex?: number;
+  pendingTools?: Map<number, PendingTool>;
+  pendingBlocks?: PendingBlock[];
   stopReason: Anthropic.Message["stop_reason"];
   finished: boolean;
 }
@@ -271,6 +285,7 @@ export class MessagesToChatCompletionConverter {
     if (!choice) {
       // Usage-only chunk (empty choices) emitted last when stream_options.include_usage is set.
       if (chunk.usage) {
+        this.finishBlocks(state, events);
         this.emitTerminalEvents(state, events, chunk.usage);
       }
       return events;
@@ -315,101 +330,46 @@ export class MessagesToChatCompletionConverter {
       });
     }
 
-    // Tool call deltas
-    if (delta.tool_calls && delta.tool_calls.length) {
+    // A single delta may carry text as well as tool calls.
+    const reasoning = this.getReasoning(delta);
+    if (reasoning) this.emitTextDelta(state, events, "thinking", reasoning);
+    if (delta.content) this.emitTextDelta(state, events, "text", delta.content);
+    const annotations = (delta as any).annotations as
+      | OpenAI.ChatCompletionMessage.Annotation[]
+      | undefined;
+    if (annotations?.length) this.emitSearchResults(state, events, annotations);
+
+    // Chat has no per-call finish marker. Keep the first tool open even
+    // when text intervenes, and finish later blocks in first-seen order.
+    if (delta.tool_calls?.length) {
       for (const tc of delta.tool_calls) {
-        if (tc.id && tc.function?.name) {
-          this.transitionBlock(state, events, "tool_use");
-          state.toolCallIndexMap.set(tc.index, state.currentBlockIndex);
-
-          events.push({
-            type: "content_block_start",
-            index: state.currentBlockIndex,
-            content_block: {
-              type: "tool_use",
-              id: tc.id,
-              name: tc.function.name,
-              input: {},
-              caller: { type: "direct" },
-            },
-          });
-
-          if (tc.function.arguments) {
-            events.push({
-              type: "content_block_delta",
-              index: state.currentBlockIndex,
-              delta: {
-                type: "input_json_delta",
-                partial_json: tc.function.arguments,
-              },
-            });
-          }
-        } else if (tc.function?.arguments) {
-          const blockIndex = state.toolCallIndexMap.get(tc.index) ?? state.currentBlockIndex;
-          events.push({
-            type: "content_block_delta",
-            index: blockIndex,
-            delta: {
-              type: "input_json_delta",
-              partial_json: tc.function.arguments,
-            },
-          });
+        if (tc.index == null) continue;
+        const args = tc.function?.arguments;
+        if (tc.index === state.activeToolIndex) {
+          if (args) this.emitToolArgumentsDelta(events, state.currentBlockIndex, args);
+          continue;
         }
-      }
-    } else if (this.hasReasoning(delta)) {
-      // Reasoning delta -> thinking block
-      if (state.currentBlockType !== "thinking") {
-        this.transitionBlock(state, events, "thinking");
-        events.push({
-          type: "content_block_start",
-          index: state.currentBlockIndex,
-          content_block: { type: "thinking", thinking: "", signature: "" },
-        });
-      }
-      events.push({
-        type: "content_block_delta",
-        index: state.currentBlockIndex,
-        delta: { type: "thinking_delta", thinking: this.getReasoning(delta) },
-      });
-    } else if (delta.content) {
-      // Text content delta
-      if (state.currentBlockType !== "text") {
-        this.transitionBlock(state, events, "text");
-        events.push({
-          type: "content_block_start",
-          index: state.currentBlockIndex,
-          content_block: { type: "text", text: "", citations: null },
-        });
-      }
-      events.push({
-        type: "content_block_delta",
-        index: state.currentBlockIndex,
-        delta: { type: "text_delta", text: delta.content },
-      });
-    } else {
-      // Annotations delta -> web_search_tool_result
-      const annotations = (delta as any).annotations as
-        | OpenAI.ChatCompletionMessage.Annotation[]
-        | undefined;
-      if (annotations && annotations.length > 0) {
-        this.transitionBlock(state, events, "web_search_tool_result");
-        const searchResults = annotations.map(a => ({
-          type: "web_search_result" as const,
-          title: a.url_citation.title,
-          url: a.url_citation.url,
-          encrypted_content: "",
-          page_age: null,
-        }));
-        events.push({
-          type: "content_block_start",
-          index: state.currentBlockIndex,
-          content_block: {
-            type: "web_search_tool_result",
-            content: searchResults,
-            tool_use_id: `websearch_${this.generateId()}`,
-            caller: { type: "direct" },
-          },
-        });
+        const pending = state.pendingTools?.get(tc.index);
+        if (pending) {
+          if (args) pending.parts.push(args);
+          continue;
+        }
+        if (!tc.id || !tc.function?.name) continue;
+        if (state.activeToolIndex === undefined) {
+          this.transitionBlock(state, events, "tool_use");
+          state.activeToolIndex = tc.index;
+          this.startTool(events, state.currentBlockIndex, tc.id, tc.function.name);
+          if (args) this.emitToolArgumentsDelta(events, state.currentBlockIndex, args);
+        } else {
+          const tool: PendingTool = {
+            type: "tool_use",
+            id: tc.id,
+            name: tc.function.name,
+            parts: args ? [args] : [],
+          };
+          (state.pendingTools ??= new Map()).set(tc.index, tool);
+          (state.pendingBlocks ??= []).push(tool);
+        }
       }
     }
 
@@ -421,13 +381,7 @@ export class MessagesToChatCompletionConverter {
     if (choice.finish_reason) {
       state.stopReason = this.mapFinishReasonToStopReason(choice.finish_reason);
 
-      if (state.currentBlockType !== null) {
-        events.push({
-          type: "content_block_stop",
-          index: state.currentBlockIndex,
-        });
-        state.currentBlockType = null;
-      }
+      this.finishBlocks(state, events);
 
       if (chunk.usage) {
         this.emitTerminalEvents(state, events, chunk.usage);
@@ -470,10 +424,116 @@ export class MessagesToChatCompletionConverter {
       currentBlockType: null,
       id: "",
       model: "",
-      toolCallIndexMap: new Map(),
       stopReason: null,
       finished: false,
     };
+  }
+
+  private startTool(
+    events: Anthropic.RawMessageStreamEvent[],
+    index: number,
+    id: string,
+    name: string
+  ): void {
+    events.push({
+      type: "content_block_start",
+      index,
+      content_block: { type: "tool_use", id, name, input: {}, caller: { type: "direct" } },
+    });
+  }
+
+  private emitToolArgumentsDelta(
+    events: Anthropic.RawMessageStreamEvent[],
+    index: number,
+    args: string
+  ): void {
+    events.push({
+      type: "content_block_delta",
+      index,
+      delta: { type: "input_json_delta", partial_json: args },
+    });
+  }
+
+  private emitTextDelta(
+    state: StreamState,
+    events: Anthropic.RawMessageStreamEvent[],
+    type: "thinking" | "text",
+    text: string
+  ): void {
+    if (state.activeToolIndex !== undefined) {
+      const blocks = (state.pendingBlocks ??= []);
+      const last = blocks.at(-1);
+      if (last?.type === type) last.parts.push(text);
+      else blocks.push({ type, parts: [text] });
+      return;
+    }
+    if (state.currentBlockType !== type) {
+      this.transitionBlock(state, events, type);
+      events.push({
+        type: "content_block_start",
+        index: state.currentBlockIndex,
+        content_block:
+          type === "text"
+            ? { type, text: "", citations: null }
+            : { type, thinking: "", signature: "" },
+      });
+    }
+    events.push({
+      type: "content_block_delta",
+      index: state.currentBlockIndex,
+      delta:
+        type === "text" ? { type: "text_delta", text } : { type: "thinking_delta", thinking: text },
+    });
+  }
+
+  private emitSearchResults(
+    state: StreamState,
+    events: Anthropic.RawMessageStreamEvent[],
+    annotations: OpenAI.ChatCompletionMessage.Annotation[]
+  ): void {
+    if (state.activeToolIndex !== undefined) {
+      (state.pendingBlocks ??= []).push({ type: "web_search_tool_result", annotations });
+      return;
+    }
+    this.transitionBlock(state, events, "web_search_tool_result");
+    events.push({
+      type: "content_block_start",
+      index: state.currentBlockIndex,
+      content_block: {
+        type: "web_search_tool_result",
+        content: annotations.map(a => ({
+          type: "web_search_result" as const,
+          title: a.url_citation.title,
+          url: a.url_citation.url,
+          encrypted_content: "",
+          page_age: null,
+        })),
+        tool_use_id: `websearch_${this.generateId()}`,
+        caller: { type: "direct" },
+      },
+    });
+  }
+
+  private finishBlocks(state: StreamState, events: Anthropic.RawMessageStreamEvent[]): void {
+    state.activeToolIndex = undefined;
+    if (state.pendingBlocks) {
+      for (const block of state.pendingBlocks) {
+        if (block.type === "tool_use") {
+          this.transitionBlock(state, events, "tool_use");
+          this.startTool(events, state.currentBlockIndex, block.id, block.name);
+          // Keep the raw arguments, including partial JSON on length truncation.
+          if (block.parts.length)
+            this.emitToolArgumentsDelta(events, state.currentBlockIndex, block.parts.join(""));
+        } else if (block.type === "web_search_tool_result") {
+          this.emitSearchResults(state, events, block.annotations);
+        } else {
+          this.emitTextDelta(state, events, block.type, block.parts.join(""));
+        }
+      }
+      state.pendingBlocks = undefined;
+      state.pendingTools = undefined;
+    }
+    this.transitionBlock(state, events, null);
   }
 
   private transitionBlock(
@@ -484,12 +544,8 @@ export class MessagesToChatCompletionConverter {
     if (state.currentBlockType !== null) {
       events.push({ type: "content_block_stop", index: state.currentBlockIndex });
     }
-    state.currentBlockIndex++;
+    if (newType !== null) state.currentBlockIndex++;
     state.currentBlockType = newType;
-  }
-
-  private hasReasoning(delta: Record<string, any>): boolean {
-    return !!delta["reasoning"] || !!delta["reasoning_content"];
   }
 
   private getReasoning(delta: Record<string, any>): string {
